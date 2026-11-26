@@ -102,8 +102,8 @@ async function calculateStayPrice({
   const additionalAdultPrice = property.additionalAdultPrice !== undefined ? property.additionalAdultPrice : 500;
   const additionalChildPrice = property.additionalChildPrice !== undefined ? property.additionalChildPrice : 300;
   const extraBedPrice = property.extraBedPrice !== undefined ? property.extraBedPrice : 400;
-  const weekendMultiplier = property.weekendMultiplier || 1.15;
-  const weekendFixedPrice = property.weekendPrice || 0;
+  const weekendMultiplier = property.weekendMultiplier || 1.0;
+  const weekendFixedPrice = Number(property.weekendPrice) || 0;
   const seasonalRates = property.seasonalRates || [];
 
   // 2. Generate each night in stay and compute nightly rate
@@ -121,7 +121,7 @@ async function calculateStayPrice({
     let nightRate = basePricePerNight;
     let rateType = "standard";
 
-    // Seasonal check
+    // Seasonal check: only applies if date falls in a configured season range
     const matchedSeason = seasonalRates.find((s) => {
       return dateStr >= s.startDate && dateStr <= s.endDate;
     });
@@ -129,11 +129,8 @@ async function calculateStayPrice({
     if (matchedSeason && matchedSeason.pricePerNight) {
       nightRate = matchedSeason.pricePerNight;
       rateType = `seasonal (${matchedSeason.name || "Special Season"})`;
-    } else if (property.seasonalPrice && property.seasonalPrice > 0) {
-      nightRate = property.seasonalPrice;
-      rateType = "seasonal";
-    } else if (isWeekend) {
-      if (weekendFixedPrice > 0) {
+    } else if (isWeekend && (weekendFixedPrice > basePricePerNight || weekendMultiplier > 1)) {
+      if (weekendFixedPrice > basePricePerNight) {
         nightRate = weekendFixedPrice;
         rateType = "weekend";
       } else if (weekendMultiplier > 1) {

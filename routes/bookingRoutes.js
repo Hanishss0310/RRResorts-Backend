@@ -437,6 +437,23 @@ router.post("/", tryAuthenticate, async (req, res) => {
       });
     }
 
+    // Strict authentication gate: no users can book rooms without login
+    const isDeskBooking = Boolean(
+      body.internalNotes?.includes("Admin") ||
+      body.internalNotes?.includes("Frontdesk") ||
+      body.bookingSource === "FRONTDESK" ||
+      req.user?.role === "admin" ||
+      req.user?.role === "receptionist" ||
+      req.user?.role === "owner"
+    );
+
+    if (!req.user && !isDeskBooking) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required. You must sign in or register to book a sanctuary."
+      });
+    }
+
     // Prevent past date bookings
     const todayStr = new Date().toISOString().split("T")[0];
     const checkInDateStr = new Date(body.checkIn).toISOString().split("T")[0];

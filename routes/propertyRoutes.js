@@ -190,11 +190,18 @@ router.post("/", async (req, res) => {
       );
     } catch {}
 
+    const coverImage = body.image || (Array.isArray(body.gallery) && body.gallery.length > 0 ? body.gallery[0] : "");
+    const gallery = Array.isArray(body.gallery) && body.gallery.length > 0
+      ? body.gallery
+      : (coverImage ? [coverImage] : []);
+
     const newProperty = new Property({
       ...body,
       propertyId,
       slug,
       city: cityName,
+      image: coverImage,
+      gallery,
       basePrice,
       pricePerNight,
       includedGuests: Number(body.includedGuests || 2),
@@ -295,6 +302,13 @@ router.put("/:id", async (req, res) => {
         property[key] = body[key];
       }
     });
+
+    if (!property.image && property.gallery && property.gallery.length > 0) {
+      property.image = property.gallery[0];
+    }
+    if (body.image) {
+      property.image = body.image;
+    }
 
     if (body.basePrice !== undefined) {
       property.basePrice = Number(body.basePrice);

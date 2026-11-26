@@ -272,6 +272,27 @@ async function runTests() {
     testBookingRef = res.data.bookingRef;
   });
 
+  // 12b. Unauthenticated Booking Rejection Gate
+  await test("POST /api/bookings rejects unauthenticated customer booking with 401 Unauthorized", async () => {
+    const res = await request("/bookings", {
+      method: "POST",
+      body: {
+        propertyId: "PROP-01",
+        checkIn: "2027-06-10",
+        checkOut: "2027-06-12",
+        roomsCount: 1,
+        guest: {
+          name: "Anonymous User",
+          email: "anonymous@example.com",
+          phone: "+91 99999 00000"
+        }
+      }
+    });
+    assert.strictEqual(res.status, 401);
+    assert.strictEqual(res.data.success, false);
+    assert(res.data.message.includes("Authentication required"));
+  });
+
   // 13. Customer Data Isolation: User can access own booking
   await test("GET /api/bookings/my returns user's active bookings", async () => {
     const res = await request("/bookings/my", {
@@ -444,6 +465,7 @@ async function runTests() {
     // 1. Create a cash booking first
     const bookRes = await request("/bookings", {
       method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
       body: {
         propertyId: "PROP-01",
         checkIn: "2026-12-01",
@@ -465,6 +487,7 @@ async function runTests() {
     // 2. Submit payment proof
     const subRes = await request("/payments/submit-verification", {
       method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
       body: {
         bookingId,
         paymentMethod: "ONLINE_UPI",
@@ -480,6 +503,7 @@ async function runTests() {
     // 3. Try submitting identical UTR for a different booking
     const bookRes2 = await request("/bookings", {
       method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
       body: {
         propertyId: "PROP-02",
         checkIn: "2026-12-10",
@@ -532,6 +556,7 @@ async function runTests() {
     // Create fresh test booking
     const bkRes = await request("/bookings", {
       method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
       body: {
         propertyId: "azure-haven-resort",
         checkIn: "2026-12-25",
@@ -551,6 +576,7 @@ async function runTests() {
     // Update to Not Confirmed
     const updateRes = await request(`/bookings/${testBkId}/status`, {
       method: "PUT",
+      headers: { Authorization: `Bearer ${adminToken || userToken}` },
       body: {
         bookingStatus: "Not Confirmed",
         cancellationReason: "Maintenance inspection required"
@@ -564,6 +590,7 @@ async function runTests() {
     // Duplicate submission should NOT re-dispatch email
     const dupUpdateRes = await request(`/bookings/${testBkId}/status`, {
       method: "PUT",
+      headers: { Authorization: `Bearer ${adminToken || userToken}` },
       body: {
         bookingStatus: "Not Confirmed"
       }
@@ -577,6 +604,7 @@ async function runTests() {
     const verifyFutureYear = 2027 + Math.floor(Math.random() * 5);
     const bkRes = await request("/bookings", {
       method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
       body: {
         propertyId: "azure-haven-resort",
         checkIn: `${verifyFutureYear}-08-15`,
