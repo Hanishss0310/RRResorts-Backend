@@ -38,10 +38,53 @@ function getDatesInRange(startDateStr, endDateStr) {
 }
 
 /**
+ * Resolve roomTypes list from property.roomTypes or legacy seoMetadata.metaDescription
+ */
+function getPropertyRoomTypes(property) {
+  if (Array.isArray(property.roomTypes) && property.roomTypes.length > 0) {
+    return property.roomTypes;
+  }
+  if (property.seoMetadata?.metaDescription) {
+    try {
+      const parsed = JSON.parse(property.seoMetadata.metaDescription);
+      if (parsed && Array.isArray(parsed.roomTypes)) return parsed.roomTypes;
+    } catch {}
+  }
+  return [];
+}
+
+/**
+ * Normalize rate plans within a roomType (supports Array & legacy Object format)
+ */
+function normalizeRoomPlans(plans, fallbackPrice = 2500) {
+  if (Array.isArray(plans) && plans.length > 0) {
+    return plans.map((p, idx) => ({
+      id: p.id || `plan_${idx + 1}`,
+      name: (p.name && String(p.name).trim()) || `Plan ${idx + 1}`,
+      price: Number(p.price ?? fallbackPrice)
+    }));
+  }
+  if (plans && typeof plans === "object") {
+    return Object.entries(plans)
+      .filter(([, val]) => val && typeof val === "object")
+      .map(([key, val], idx) => ({
+        id: val.id || key || `plan_${idx + 1}`,
+        name: (val.name && String(val.name).trim()) || (key === "withBreakfast" ? "Room with Breakfast" : key === "roomOnly" ? "Room Only" : key),
+        price: Number(val.price ?? fallbackPrice)
+      }));
+  }
+  return [];
+}
+
+/**
  * Calculate price breakdown for a stay
  */
 async function calculateStayPrice({
   propertyId,
+  roomTypeId = null,
+  roomType = null,
+  planId = null,
+  ratePlan = null,
   checkIn,
   checkOut,
   roomsCount = 1,
@@ -74,10 +117,40 @@ async function calculateStayPrice({
   const numChildren = Math.max(0, parseInt(children, 10) || 0);
   const numExtraBeds = Math.max(0, parseInt(extraBeds, 10) || 0);
 
-  // People-Based Room Capacity Configuration
-  const maxOccupancyPerRoom = property.maxOccupancy || (property.maxAdults ? property.maxAdults + (property.maxChildren || 2) : 5);
-  const maxAdultsPerRoom = property.maxAdults || 4;
-  const maxChildrenPerRoom = property.maxChildren || 3;
+  // Resolve specific Room Type and Rate Plan if specified
+  const roomTypesList = getPropertyRoomTypes(property);
+  let matchedRoomType = null;
+  if (roomTypesList.length > 0) {
+    if (roomTypeId) {
+      matchedRoomType = roomTypesList.find((rt) => rt.id === roomTypeId);
+    }
+    if (!matchedRoomType && roomType) {
+      const rtLower = String(roomType).toLowerCase();
+      matchedRoomType = roomTypesList.find(
+        (rt) => rt.name && (rt.name.toLowerCase() === rtLower || rtLower.startsWith(rt.name.toLowerCase()))
+      );
+    }
+  }
+
+  let matchedPlan = null;
+  if (matchedRoomType) {
+    const plansList = normalizeRoomPlans(matchedRoomType.plans, property.basePrice || property.pricePerNight || 2500);
+    if (planId) {
+      matchedPlan = plansList.find((p) => p.id === planId);
+    }
+    if (!matchedPlan && ratePlan) {
+      const rpLower = String(ratePlan).toLowerCase().trim();
+      matchedPlan = plansList.find((p) => p.name.toLowerCase().trim() === rpLower);
+    }
+  }
+
+  // People-Based Room Capacity Configuration (Room Type overrides Property defaults when present)
+  const maxOccupancyPerRoom =
+    Number(matchedRoomType?.maxGuests) ||
+    property.maxOccupancy ||
+    (property.maxAdults ? property.maxAdults + (property.maxChildren || 2) : 5);
+  const maxAdultsPerRoom = Number(matchedRoomType?.maxAdults) || property.maxAdults || 4;
+  const maxChildrenPerRoom = Number(matchedRoomType?.maxChildren ?? property.maxChildren ?? 3);
   const includedGuestsPerRoom = property.includedGuests || 2;
 
   const totalMaxOccupancy = maxOccupancyPerRoom * rooms;
@@ -97,8 +170,8 @@ async function calculateStayPrice({
     );
   }
 
-  // Pricing Parameters
-  const basePricePerNight = property.basePrice || property.pricePerNight || 2500;
+  // Pricing Parameters (Selected Plan tariff overrides Property basePrice when matched)
+  const basePricePerNight = matchedPlan ? Number(matchedPlan.price) : (property.basePrice || property.pricePerNight || 2500);
   const additionalAdultPrice = property.additionalAdultPrice !== undefined ? property.additionalAdultPrice : 500;
   const additionalChildPrice = property.additionalChildPrice !== undefined ? property.additionalChildPrice : 300;
   const extraBedPrice = property.extraBedPrice !== undefined ? property.extraBedPrice : 400;
@@ -247,22 +320,34 @@ async function calculateStayPrice({
 
   const taxableAmount = Math.max(0, subTotalBeforeDiscount - discountAmount);
 
-  // 6. GST Taxes (Configured custom GST Amount or Percentage, otherwise standard government slab)
+  // 6. GST Taxes (Room-type tax overrides property tax when a room category is matched)
   let taxRate = 0.12;
   let taxes = 0;
 
-  if (property.gstType === "fixed" && property.gstAmount !== undefined && property.gstAmount !== null && Number(property.gstAmount) >= 0) {
-    taxes = Math.round(Number(property.gstAmount));
-    taxRate = taxableAmount > 0 ? (taxes / taxableAmount) : 0;
-  } else if (property.gstAmount !== undefined && property.gstAmount !== null && Number(property.gstAmount) > 0) {
-    taxes = Math.round(Number(property.gstAmount));
-    taxRate = taxableAmount > 0 ? (taxes / taxableAmount) : 0;
-  } else if (property.gstPercentage !== undefined && property.gstPercentage !== null && !isNaN(property.gstPercentage)) {
-    taxRate = Number(property.gstPercentage) / 100;
-    taxes = Math.round(taxableAmount * taxRate);
-  } else if (property.gstType === "exempt") {
+  const effectiveGstType = matchedRoomType?.gstType || property.gstType;
+  const effectiveGstAmount = matchedRoomType ? matchedRoomType.gstAmount : property.gstAmount;
+  const effectiveGstPercentage = matchedRoomType ? matchedRoomType.gstPercentage : property.gstPercentage;
+
+  if (effectiveGstType === "exempt") {
     taxRate = 0;
     taxes = 0;
+  } else if (effectiveGstType === "fixed" && effectiveGstAmount !== undefined && effectiveGstAmount !== null && Number(effectiveGstAmount) >= 0) {
+    taxes = Math.round(Number(effectiveGstAmount) * nightsCount * rooms);
+    taxRate = taxableAmount > 0 ? (taxes / taxableAmount) : 0;
+  } else if (effectiveGstType === "percentage" && effectiveGstPercentage !== undefined && effectiveGstPercentage !== null && !isNaN(effectiveGstPercentage)) {
+    taxRate = Number(effectiveGstPercentage) / 100;
+    taxes = Math.round(taxableAmount * taxRate);
+  } else if (effectiveGstAmount !== undefined && effectiveGstAmount !== null && Number(effectiveGstAmount) > 0 && !matchedRoomType) {
+    taxes = Math.round(Number(effectiveGstAmount));
+    taxRate = taxableAmount > 0 ? (taxes / taxableAmount) : 0;
+  } else if (effectiveGstAmount !== undefined && effectiveGstAmount !== null && Number(effectiveGstAmount) > 0 && matchedRoomType) {
+    // Room-type standard per-night fixed or calculated fallback matches frontend per-night room GST
+    const avgNightlyRate = (totalBaseRoomCost + totalExtraGuestCharges) / (nightsCount * rooms);
+    taxRate = avgNightlyRate >= 7500 ? 0.18 : 0.12;
+    taxes = Math.round(taxableAmount * taxRate);
+  } else if (effectiveGstPercentage !== undefined && effectiveGstPercentage !== null && !isNaN(effectiveGstPercentage)) {
+    taxRate = Number(effectiveGstPercentage) / 100;
+    taxes = Math.round(taxableAmount * taxRate);
   } else {
     // Standard Slab (Under ₹7,500/night avg => 12%, ₹7,500+ => 18%)
     const avgNightlyRate = (totalBaseRoomCost + totalExtraGuestCharges) / (nightsCount * rooms);
@@ -286,6 +371,10 @@ async function calculateStayPrice({
   return {
     propertyId: property.propertyId,
     propertyName: property.name,
+    roomTypeId: matchedRoomType?.id || roomTypeId || "",
+    roomTypeName: matchedRoomType?.name || roomType || "",
+    planId: matchedPlan?.id || planId || "",
+    ratePlanName: matchedPlan?.name || ratePlan || "",
     checkIn: toDateStr(stayDates[0]),
     checkOut: toDateStr(new Date(stayDates[stayDates.length - 1].getTime() + 86400000)),
     nights: nightsCount,

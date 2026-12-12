@@ -52,6 +52,10 @@ router.post("/calculate-price", async (req, res) => {
   try {
     const {
       propertyId,
+      roomTypeId,
+      roomType,
+      planId,
+      ratePlan,
       checkIn,
       checkOut,
       roomsCount,
@@ -71,6 +75,10 @@ router.post("/calculate-price", async (req, res) => {
 
     const priceBreakdown = await calculateStayPrice({
       propertyId,
+      roomTypeId,
+      roomType,
+      planId,
+      ratePlan,
       checkIn,
       checkOut,
       roomsCount: roomsCount || req.body.rooms || 1,
@@ -518,6 +526,10 @@ router.post("/", tryAuthenticate, async (req, res) => {
     try {
       calculated = await calculateStayPrice({
         propertyId: property.propertyId,
+        roomTypeId: body.roomTypeId,
+        roomType: body.roomCategory || body.roomType,
+        planId: body.planId,
+        ratePlan: body.ratePlan,
         checkIn: body.checkIn,
         checkOut: body.checkOut,
         roomsCount: requestedRooms,
@@ -541,32 +553,61 @@ router.post("/", tryAuthenticate, async (req, res) => {
     const guestName = body.guest.name || req.user?.name || "Guest Traveler";
     const guestPhone = body.guest.phone || req.user?.phone || "";
 
-    const totalAmount = isCash ? calculated.pricing.cashTotal : calculated.pricing.onlineTotal;
-    const cashSurcharge = isCash ? calculated.pricing.cashSurcharge : 0;
+    const totalAmount = (isDeskBooking && body.totalAmount !== undefined && Number(body.totalAmount) > 0)
+      ? Number(body.totalAmount)
+      : (isCash ? calculated.pricing.cashTotal : calculated.pricing.onlineTotal);
+    const cashSurcharge = (isDeskBooking) ? 0 : (isCash ? calculated.pricing.cashSurcharge : 0);
 
     let initialPaymentStatus;
     let initialBookingStatus;
     let holdExpiresAt = null;
+    let paidAmount = 0;
+    let advanceAmount = 0;
 
-    if (isCash) {
-      initialPaymentStatus = "CASH_PENDING";
-      initialBookingStatus = "Pending";
-      holdExpiresAt = null; // Cash bookings held for admin approval
-    } else if (body.paymentStatus === "Paid" || body.paymentStatus === "PAID") {
-      initialPaymentStatus = "PAID";
-      initialBookingStatus = "Confirmed";
-    } else if (body.utrNumber || body.transactionId || body.paymentStatus === "PENDING_VERIFICATION") {
-      initialPaymentStatus = "PENDING_VERIFICATION";
-      initialBookingStatus = "Pending";
-      holdExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour for admin to verify
+    if (isDeskBooking) {
+      const requestedAdvance =
+        body.advanceAmount !== undefined
+          ? Number(body.advanceAmount)
+          : body.paidAmount !== undefined
+          ? Number(body.paidAmount)
+          : totalAmount;
+      advanceAmount = Math.max(0, isNaN(requestedAdvance) ? 0 : requestedAdvance);
+      paidAmount = advanceAmount;
+      const balance = Math.max(0, totalAmount - paidAmount);
+      if (balance === 0 && paidAmount > 0) {
+        initialPaymentStatus = "PAID";
+      } else if (paidAmount > 0) {
+        initialPaymentStatus = "Partial";
+      } else {
+        initialPaymentStatus = isCash ? "CASH_PENDING" : "Pending";
+      }
+      initialBookingStatus = body.bookingStatus || "Confirmed";
     } else {
-      initialPaymentStatus = "INITIATED";
-      initialBookingStatus = "Pending";
-      holdExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15-minute temporary hold for online checkout
+      if (isCash) {
+        initialPaymentStatus = "CASH_PENDING";
+        initialBookingStatus = "Pending";
+        holdExpiresAt = null; // Cash bookings held for admin approval
+      } else if (body.paymentStatus === "Paid" || body.paymentStatus === "PAID") {
+        initialPaymentStatus = "PAID";
+        initialBookingStatus = "Confirmed";
+      } else if (body.utrNumber || body.transactionId || body.paymentStatus === "PENDING_VERIFICATION") {
+        initialPaymentStatus = "PENDING_VERIFICATION";
+        initialBookingStatus = "Pending";
+        holdExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour for admin to verify
+      } else {
+        initialPaymentStatus = "INITIATED";
+        initialBookingStatus = "Pending";
+        holdExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15-minute temporary hold for online checkout
+      }
+      paidAmount = initialPaymentStatus === "PAID" ? totalAmount : 0;
+      advanceAmount = paidAmount;
     }
 
-    const paidAmount = initialPaymentStatus === "PAID" ? totalAmount : 0;
-    const pendingAmount = Math.max(0, totalAmount - paidAmount);
+    const finalTotalAmount = (body.totalAmount !== undefined && body.totalAmount !== null && Number(body.totalAmount) > 0)
+      ? Number(body.totalAmount)
+      : totalAmount;
+    const pendingAmount = Math.max(0, finalTotalAmount - paidAmount);
+    const remainingBalance = pendingAmount;
 
     const newBooking = new Booking({
       bookingId,
@@ -576,6 +617,9 @@ router.post("/", tryAuthenticate, async (req, res) => {
       propertyName: property.name,
       propertyImage: body.propertyImage || property.image,
       roomType: body.roomType || property.roomType || "Luxury Suite",
+      roomTypeId: calculated.roomTypeId || body.roomTypeId || "",
+      planId: calculated.planId || body.planId || "",
+      ratePlan: calculated.ratePlanName || body.ratePlan || "",
       roomId: body.roomId || "",
       roomNumber: body.roomNumber || "",
       checkIn: body.checkIn,
@@ -591,7 +635,9 @@ router.post("/", tryAuthenticate, async (req, res) => {
         address: body.guest.address || ""
       },
       selectedMeals: body.selectedMeals || {},
-      roomTotal: calculated.pricing.totalRoomCost || calculated.pricing.totalBaseRoomCost || 0,
+      roomTotal: (isDeskBooking && body.baseAmount !== undefined)
+        ? Number(body.baseAmount)
+        : (calculated.pricing.totalRoomCost || calculated.pricing.totalBaseRoomCost || 0),
       mealTotal: calculated.pricing.mealTotal,
       taxes: (body.taxes !== undefined && body.taxes !== null)
         ? Number(body.taxes)
@@ -601,15 +647,15 @@ router.post("/", tryAuthenticate, async (req, res) => {
       cashSurcharge,
       couponCode: calculated.pricing.appliedCoupon ? calculated.pricing.appliedCoupon.code : "",
       discountAmount: calculated.pricing.discountAmount,
-      totalAmount: (body.totalAmount !== undefined && body.totalAmount !== null && Number(body.totalAmount) > 0)
-        ? Number(body.totalAmount)
-        : totalAmount,
+      totalAmount: finalTotalAmount,
       paidAmount,
       pendingAmount,
+      advanceAmount,
+      remainingBalance,
       paymentStatus: initialPaymentStatus,
       bookingStatus: initialBookingStatus,
       statusCategory: "active",
-      paymentMethod: isCash ? "CASH" : (body.paymentMethod || "ONLINE_UPI"),
+      paymentMethod: (isDeskBooking && body.paymentMethod) ? body.paymentMethod : (isCash ? "CASH" : (body.paymentMethod || "ONLINE_UPI")),
       transactionId: body.transactionId || body.utrNumber || "",
       utrNumber: body.utrNumber || body.transactionId || "",
       payerUpiId: body.payerUpiId || "",
@@ -631,9 +677,14 @@ router.post("/", tryAuthenticate, async (req, res) => {
 
     await newBooking.save();
 
-    // Create payment record if paid online or pending verification
-    if (paidAmount > 0 || initialPaymentStatus === "PENDING_VERIFICATION") {
+    // Create payment record if paid online, manual advance paid, or pending verification
+    if (paidAmount > 0 || initialPaymentStatus === "PENDING_VERIFICATION" || (isDeskBooking && remainingBalance > 0)) {
       const txnId = body.transactionId || body.utrNumber || `TXN-${Date.now().toString().slice(-6)}`;
+      const isDeskAdvance = isDeskBooking && paidAmount > 0 && remainingBalance > 0;
+      const paymentStatusForRecord =
+        paidAmount > 0
+          ? (isDeskBooking ? "PAID" : initialPaymentStatus)
+          : (initialPaymentStatus === "CASH_PENDING" ? "CASH_PENDING" : initialPaymentStatus);
       const paymentRecord = new Payment({
         paymentId: `PAY-${newBooking.bookingId}-${Date.now().toString().slice(-4)}`,
         transactionId: txnId,
@@ -645,10 +696,17 @@ router.post("/", tryAuthenticate, async (req, res) => {
         guestName,
         guestEmail,
         guestPhone,
-        amount: paidAmount > 0 ? paidAmount : totalAmount,
+        amount: paidAmount > 0 ? paidAmount : finalTotalAmount,
         paymentMethod: newBooking.paymentMethod,
-        paymentStatus: initialPaymentStatus,
-        verificationStatus: initialPaymentStatus === "PAID" ? "VERIFIED" : "PENDING",
+        gateway: isDeskBooking ? (isCash ? "CASH" : "MANUAL") : (isCash ? "CASH" : "DIRECT_UPI"),
+        paymentType: paidAmount === 0 ? "FULL" : (remainingBalance > 0 ? "ADVANCE" : "FULL"),
+        paymentStatus: paymentStatusForRecord,
+        verificationStatus: paidAmount > 0 && isDeskBooking ? "VERIFIED" : (initialPaymentStatus === "PAID" ? "VERIFIED" : "PENDING"),
+        verifiedBy: isDeskBooking && paidAmount > 0 ? (req.user?.name || "Admin Frontdesk") : null,
+        verifiedAt: isDeskBooking && paidAmount > 0 ? new Date() : null,
+        verificationNotes: isDeskAdvance
+          ? `Advance payment of ₹${paidAmount.toLocaleString("en-IN")} received at frontdesk. Remaining balance: ₹${remainingBalance.toLocaleString("en-IN")}.`
+          : (isDeskBooking && paidAmount > 0 ? "Full payment collected at frontdesk." : ""),
         razorpayOrderId: body.razorpayOrderId || "",
         razorpayPaymentId: body.razorpayPaymentId || ""
       });
@@ -989,6 +1047,159 @@ router.post("/:id/reject-payment", tryAuthenticate, async (req, res) => {
   }
 });
 
+// POST /api/bookings/:id/collect-payment - Record partial or remaining balance payment
+router.post("/:id/collect-payment", tryAuthenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      amountPaid,
+      paymentMethod = "Cash at Desk",
+      transactionId = "",
+      notes = "",
+      collectedBy = ""
+    } = req.body;
+
+    const amount = Number(amountPaid);
+    if (!amount || isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, message: "Please enter a valid payment amount greater than ₹0." });
+    }
+
+    const booking = await Booking.findOne({
+      $or: [
+        { bookingId: id },
+        { bookingRef: id },
+        ...(id.match(/^[0-9a-fA-F]{24}$/) ? [{ _id: id }] : [])
+      ]
+    });
+
+    if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+
+    const collector = req.user?.name || collectedBy || "Admin Desk";
+    const totalAmount = Number(booking.totalAmount || 0);
+    const prevPaid = Number(booking.paidAmount || 0);
+    const newPaidAmount = prevPaid + amount;
+    const newRemaining = Math.max(0, totalAmount - newPaidAmount);
+
+    booking.paidAmount = newPaidAmount;
+    booking.pendingAmount = newRemaining;
+    booking.remainingBalance = newRemaining;
+    if (booking.advanceAmount === undefined || booking.advanceAmount === null) {
+      booking.advanceAmount = prevPaid;
+    }
+    booking.paymentStatus = newRemaining === 0 ? "PAID" : "Partial";
+    if (booking.bookingStatus === "Pending" || booking.bookingStatus === "Pending Confirmation") {
+      booking.bookingStatus = "Confirmed";
+    }
+
+    const txnRef = (transactionId && transactionId.trim()) || `COLL-${Date.now().toString().slice(-6)}`;
+    const defaultNote =
+      newRemaining === 0
+        ? `Remaining balance of ₹${amount.toLocaleString("en-IN")} received via ${paymentMethod}. Settled in full.`
+        : `Installment of ₹${amount.toLocaleString("en-IN")} received via ${paymentMethod}. Remaining balance: ₹${newRemaining.toLocaleString("en-IN")}.`;
+
+    booking.statusHistory.push({
+      status: newRemaining === 0 ? "Payment Settled (PAID)" : "Partial Payment Collected",
+      changedAt: new Date(),
+      changedBy: collector,
+      note: notes ? `${notes} (Paid ₹${amount.toLocaleString("en-IN")} via ${paymentMethod})` : defaultNote
+    });
+
+    await booking.save();
+
+    // Reconcile any existing CASH_PENDING / Pending placeholder payment record
+    const existingPendingPayment = await Payment.findOne({
+      bookingId: booking.bookingId,
+      paymentStatus: { $in: ["CASH_PENDING", "Pending", "INITIATED"] }
+    });
+
+    let paymentRecord = null;
+    if (existingPendingPayment && newRemaining === 0) {
+      existingPendingPayment.amount = amount;
+      existingPendingPayment.paymentMethod = paymentMethod;
+      existingPendingPayment.gateway = paymentMethod.toLowerCase().includes("cash") ? "CASH" : "MANUAL";
+      existingPendingPayment.transactionId = txnRef;
+      existingPendingPayment.utrNumber = txnRef;
+      existingPendingPayment.paymentType = prevPaid > 0 ? "BALANCE" : "FULL";
+      existingPendingPayment.paymentStatus = "PAID";
+      existingPendingPayment.verificationStatus = "VERIFIED";
+      existingPendingPayment.verifiedBy = collector;
+      existingPendingPayment.verifiedAt = new Date();
+      existingPendingPayment.verificationNotes = notes || defaultNote;
+      existingPendingPayment.auditTrail.push({
+        action: "BALANCE_COLLECTED",
+        performedBy: collector,
+        performedAt: new Date(),
+        notes: notes || defaultNote,
+        newStatus: "PAID"
+      });
+      await existingPendingPayment.save();
+      paymentRecord = existingPendingPayment;
+    } else {
+      if (existingPendingPayment && newRemaining > 0) {
+        existingPendingPayment.amount = newRemaining;
+        existingPendingPayment.verificationNotes = `Remaining balance after ₹${amount.toLocaleString("en-IN")} installment.`;
+        await existingPendingPayment.save();
+      }
+      paymentRecord = new Payment({
+        paymentId: `PAY-${booking.bookingId}-${Date.now().toString().slice(-4)}`,
+        bookingId: booking.bookingId,
+        customerId: booking.userId || null,
+        propertyName: booking.propertyName,
+        guestName: booking.guest?.name || "Guest",
+        guestEmail: booking.guest?.email || "guest@example.com",
+        guestPhone: booking.guest?.phone || "",
+        amount,
+        currency: "INR",
+        paymentMethod,
+        gateway: paymentMethod.toLowerCase().includes("cash") ? "CASH" : "MANUAL",
+        paymentType: newRemaining === 0 ? "BALANCE" : "INSTALLMENT",
+        transactionId: txnRef,
+        utrNumber: txnRef,
+        paymentStatus: "PAID",
+        verificationStatus: "VERIFIED",
+        verifiedBy: collector,
+        verifiedAt: new Date(),
+        verificationNotes: notes || defaultNote,
+        auditTrail: [
+          {
+            action: "PAYMENT_COLLECTED",
+            performedBy: collector,
+            performedAt: new Date(),
+            notes: notes || defaultNote,
+            newStatus: "PAID"
+          }
+        ]
+      });
+      await paymentRecord.save();
+    }
+
+    try {
+      await Notification.create({
+        notificationId: `NOTIF-${Date.now()}`,
+        type: "PAYMENT_COLLECTED",
+        title: `Payment Collected (#${booking.bookingId})`,
+        message: `₹${amount.toLocaleString("en-IN")} collected via ${paymentMethod}. ${
+          newRemaining === 0 ? "Paid in full." : `Remaining balance: ₹${newRemaining.toLocaleString("en-IN")}.`
+        }`,
+        link: "/payments",
+        targetRole: "admin"
+      });
+    } catch {}
+
+    return res.status(200).json({
+      success: true,
+      message: newRemaining === 0
+        ? `Remaining balance collected! Booking #${booking.bookingId} is now PAID in full.`
+        : `Payment of ₹${amount.toLocaleString("en-IN")} recorded. Remaining balance: ₹${newRemaining.toLocaleString("en-IN")}.`,
+      data: booking,
+      payment: paymentRecord
+    });
+  } catch (err) {
+    console.error("Collect payment error:", err);
+    return res.status(500).json({ success: false, message: err.message || "Failed to collect payment" });
+  }
+});
+
 // PUT /api/bookings/:id/cash-payment - Update cash advance & balance
 router.put("/:id/cash-payment", tryAuthenticate, async (req, res) => {
   try {
@@ -1006,8 +1217,10 @@ router.put("/:id/cash-payment", tryAuthenticate, async (req, res) => {
 
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
 
+    const prevPaid = Number(booking.paidAmount || 0);
+
     if (advanceAmount !== undefined) {
-      const adv = Number(advanceAmount) || 0;
+      const adv = Math.max(0, Number(advanceAmount) || 0);
       booking.advanceAmount = adv;
       booking.paidAmount = adv;
       booking.remainingBalance = Math.max(0, booking.totalAmount - adv);
@@ -1017,6 +1230,8 @@ router.put("/:id/cash-payment", tryAuthenticate, async (req, res) => {
         booking.paymentStatus = "PAID";
       } else if (adv > 0) {
         booking.paymentStatus = "Partial";
+      } else {
+        booking.paymentStatus = "CASH_PENDING";
       }
     }
 
@@ -1032,6 +1247,36 @@ router.put("/:id/cash-payment", tryAuthenticate, async (req, res) => {
     });
 
     await booking.save();
+
+    // Sync Payment ledger if advance increased or changed
+    const delta = Number(booking.paidAmount || 0) - prevPaid;
+    if (delta > 0) {
+      try {
+        const payRec = new Payment({
+          paymentId: `PAY-${booking.bookingId}-${Date.now().toString().slice(-4)}`,
+          bookingId: booking.bookingId,
+          customerId: booking.userId || null,
+          propertyName: booking.propertyName,
+          guestName: booking.guest?.name || "Guest",
+          guestEmail: booking.guest?.email || "guest@example.com",
+          guestPhone: booking.guest?.phone || "",
+          amount: delta,
+          currency: "INR",
+          paymentMethod: booking.paymentMethod || "CASH",
+          gateway: "CASH",
+          paymentType: booking.remainingBalance === 0 ? "BALANCE" : "ADVANCE",
+          transactionId: `CASH-${Date.now().toString().slice(-6)}`,
+          paymentStatus: "PAID",
+          verificationStatus: "VERIFIED",
+          verifiedBy: updater,
+          verifiedAt: new Date(),
+          verificationNotes: notes || `Advance/Cash update: ₹${delta.toLocaleString("en-IN")} received.`
+        });
+        await payRec.save();
+      } catch (pErr) {
+        console.warn("Cash payment ledger sync notice:", pErr.message);
+      }
+    }
 
     return res.status(200).json({
       success: true,

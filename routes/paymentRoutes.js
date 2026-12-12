@@ -454,23 +454,30 @@ router.post("/:id/cash-collected", tryAuthenticate, async (req, res) => {
     }
 
     const verifierName = req.user?.name || "Receptionist";
-    const amount = Number(collectedAmount) || booking.totalAmount;
+    const collected = Number(collectedAmount) || Math.max(0, booking.totalAmount - (booking.paidAmount || 0)) || booking.totalAmount;
+    const prevPaid = Number(booking.paidAmount || 0);
+    const newTotalPaid = prevPaid > 0 && collected < booking.totalAmount ? prevPaid + collected : Math.max(prevPaid, collected);
+    const newRemaining = Math.max(0, booking.totalAmount - newTotalPaid);
 
     // Create or update payment
-    let payment = await Payment.findOne({ bookingId: booking.bookingId });
+    let payment = await Payment.findOne({
+      bookingId: booking.bookingId,
+      paymentStatus: { $in: ["CASH_PENDING", "Pending", "INITIATED"] }
+    });
     if (!payment) {
       payment = new Payment({
-        paymentId: `PAY-CASH-${booking.bookingId}`,
+        paymentId: `PAY-CASH-${booking.bookingId}-${Date.now().toString().slice(-4)}`,
         bookingId: booking.bookingId,
         customerId: booking.userId || null,
         propertyName: booking.propertyName,
         guestName: booking.guest.name,
         guestEmail: booking.guest.email,
         guestPhone: booking.guest.phone || "",
-        amount,
+        amount: collected,
         currency: "INR",
         paymentMethod: "CASH",
         gateway: "CASH",
+        paymentType: newRemaining === 0 ? (prevPaid > 0 ? "BALANCE" : "FULL") : "INSTALLMENT",
         transactionId: `CASH-${Date.now().toString().slice(-6)}`,
         paymentStatus: "PAID",
         verificationStatus: "VERIFIED",
@@ -479,6 +486,7 @@ router.post("/:id/cash-collected", tryAuthenticate, async (req, res) => {
         verifiedAt: new Date()
       });
     } else {
+      payment.amount = collected;
       payment.paymentStatus = "PAID";
       payment.verificationStatus = "VERIFIED";
       payment.verifiedBy = verifierName;
@@ -496,16 +504,17 @@ router.post("/:id/cash-collected", tryAuthenticate, async (req, res) => {
 
     await payment.save();
 
-    booking.paymentStatus = "PAID";
-    booking.paidAmount = amount;
-    booking.pendingAmount = Math.max(0, booking.totalAmount - amount);
+    booking.paidAmount = newTotalPaid;
+    booking.pendingAmount = newRemaining;
+    booking.remainingBalance = newRemaining;
+    booking.paymentStatus = newRemaining === 0 ? "PAID" : "Partial";
     booking.bookingStatus = booking.bookingStatus === "Pending" ? "Confirmed" : booking.bookingStatus;
 
     booking.statusHistory.push({
-      status: "Cash Collected (Paid)",
+      status: newRemaining === 0 ? "Cash Collected (Paid)" : "Partial Cash Collected",
       changedAt: new Date(),
       changedBy: verifierName,
-      note: `Cash payment of ₹${amount.toLocaleString("en-IN")} received at reception desk.`
+      note: `Cash payment of ₹${collected.toLocaleString("en-IN")} received at reception desk. Remaining balance: ₹${newRemaining.toLocaleString("en-IN")}.`
     });
 
     await booking.save();
@@ -516,7 +525,7 @@ router.post("/:id/cash-collected", tryAuthenticate, async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `Cash payment of ₹${amount.toLocaleString("en-IN")} recorded successfully.`,
+      message: `Cash payment of ₹${collected.toLocaleString("en-IN")} recorded successfully.`,
       data: { payment, booking }
     });
   } catch (err) {

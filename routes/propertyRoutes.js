@@ -5,6 +5,53 @@ const AuditLog = require("../Models/AuditLog");
 const City = require("../Models/City");
 const Room = require("../Models/Room");
 
+// Normalize rate plans within a roomType (supports both Array and legacy Object formats)
+function normalizeRoomPlans(plans, fallbackPrice = 2500) {
+  if (Array.isArray(plans) && plans.length > 0) {
+    return plans.map((p, idx) => ({
+      id: p.id || `plan_${idx + 1}`,
+      name: (p.name && String(p.name).trim()) || `Plan ${idx + 1}`,
+      badge: p.badge !== undefined ? String(p.badge) : "",
+      price: Number(p.price ?? fallbackPrice),
+      originalPrice: Number(p.originalPrice ?? Math.round(Number(p.price ?? fallbackPrice) * 1.8)),
+      cancellation: p.cancellation || "Non-Refundable",
+      inclusions: Array.isArray(p.inclusions) ? p.inclusions : []
+    }));
+  }
+  if (plans && typeof plans === "object") {
+    const entries = Object.entries(plans).filter(([, val]) => val && typeof val === "object");
+    if (entries.length > 0) {
+      return entries.map(([key, val], idx) => ({
+        id: val.id || key || `plan_${idx + 1}`,
+        name: (val.name && String(val.name).trim()) || (key === "withBreakfast" ? "Room with Breakfast" : key === "roomOnly" ? "Room Only" : key),
+        badge: val.badge !== undefined ? String(val.badge) : (key === "withBreakfast" ? "Breakfast" : key === "roomOnly" ? "Standard" : ""),
+        price: Number(val.price ?? fallbackPrice),
+        originalPrice: Number(val.originalPrice ?? Math.round(Number(val.price ?? fallbackPrice) * 1.8)),
+        cancellation: val.cancellation || "Non-Refundable",
+        inclusions: Array.isArray(val.inclusions) ? val.inclusions : []
+      }));
+    }
+  }
+  return [];
+}
+
+function resolveIncomingRoomTypes(body, fallbackPrice = 2500) {
+  let raw = Array.isArray(body.roomTypes) ? body.roomTypes : null;
+  if ((!raw || raw.length === 0) && body.seoMetadata?.metaDescription) {
+    try {
+      const parsed = JSON.parse(body.seoMetadata.metaDescription);
+      if (parsed && Array.isArray(parsed.roomTypes)) raw = parsed.roomTypes;
+    } catch {}
+  }
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((rt, idx) => ({
+    ...rt,
+    id: rt.id || `rt_${idx + 1}_${Date.now()}`,
+    name: (rt.name && String(rt.name).trim()) || `Room Type ${idx + 1}`,
+    plans: normalizeRoomPlans(rt.plans, fallbackPrice)
+  }));
+}
+
 // GET /api/properties - Fetch all properties with flexible filters & sorting
 router.get("/", async (req, res) => {
   try {
@@ -138,6 +185,13 @@ router.get("/:id", async (req, res) => {
     const rooms = await Room.find({ propertyId: property.propertyId }).sort({ roomNumber: 1 });
     const propertyObj = property.toObject();
     propertyObj.rooms = rooms;
+    // Hydrate roomTypes from seoMetadata if native roomTypes is empty
+    if (!Array.isArray(propertyObj.roomTypes) || propertyObj.roomTypes.length === 0) {
+      const fallbackRoomTypes = resolveIncomingRoomTypes(propertyObj, propertyObj.basePrice || propertyObj.pricePerNight || 2500);
+      if (fallbackRoomTypes && fallbackRoomTypes.length > 0) {
+        propertyObj.roomTypes = fallbackRoomTypes;
+      }
+    }
 
     return res.status(200).json({
       success: true,
@@ -195,6 +249,8 @@ router.post("/", async (req, res) => {
       ? body.gallery
       : (coverImage ? [coverImage] : []);
 
+    const normalizedRoomTypes = resolveIncomingRoomTypes(body, basePrice);
+
     const newProperty = new Property({
       ...body,
       propertyId,
@@ -202,6 +258,7 @@ router.post("/", async (req, res) => {
       city: cityName,
       image: coverImage,
       gallery,
+      ...(normalizedRoomTypes !== undefined ? { roomTypes: normalizedRoomTypes } : {}),
       basePrice,
       pricePerNight,
       includedGuests: Number(body.includedGuests || 2),
@@ -336,6 +393,11 @@ router.put("/:id", async (req, res) => {
     if (body.status !== undefined) {
       property.status = body.status;
       property.isPublished = body.status === "published";
+    }
+
+    const normalizedRoomTypes = resolveIncomingRoomTypes(body, property.basePrice || property.pricePerNight || 2500);
+    if (normalizedRoomTypes !== undefined) {
+      property.roomTypes = normalizedRoomTypes;
     }
 
     if (body.city && String(body.city).trim()) {

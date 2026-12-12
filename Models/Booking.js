@@ -31,6 +31,18 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: "Luxury Suite"
     },
+    roomTypeId: {
+      type: String,
+      default: ""
+    },
+    planId: {
+      type: String,
+      default: ""
+    },
+    ratePlan: {
+      type: String,
+      default: ""
+    },
     roomId: {
       type: String,
       default: ""

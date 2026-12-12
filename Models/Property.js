@@ -174,6 +174,32 @@ const propertySchema = new mongoose.Schema(
       type: Number,
       default: 12
     },
+    // Multi-Category Room Types & Custom Rate Plans
+    roomTypes: [
+      {
+        id: { type: String, required: true },
+        name: { type: String, required: true, trim: true },
+        maxGuests: { type: Number, default: 3 },
+        maxAdults: { type: Number, default: 2 },
+        maxChildren: { type: Number, default: 1 },
+        size: { type: String, default: "280 sq.ft (26 sq.mt)" },
+        view: { type: String, default: "City View" },
+        bedType: { type: String, default: "1 Queen Bed" },
+        bathrooms: { type: String, default: "1 Bathroom" },
+        description: { type: String, default: "" },
+        images: [{ type: String }],
+        amenities: [{ type: String }],
+        plans: { type: mongoose.Schema.Types.Mixed, default: [] },
+        gstType: {
+          type: String,
+          enum: ["standard", "percentage", "fixed", "exempt"],
+          default: "standard"
+        },
+        gstPercentage: { type: Number, default: 12 },
+        gstAmount: { type: Number, default: 0 },
+        inventory: { type: Number, default: 2 }
+      }
+    ],
     // People-Based Room Capacity & Pricing Configurations
     maxOccupancy: {
       type: Number,

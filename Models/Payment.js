@@ -82,6 +82,8 @@ const paymentSchema = new mongoose.Schema(
         "PENDING_VERIFICATION",
         "PENDING_GATEWAY",
         "PAID",
+        "PARTIAL",
+        "Partial",
         "FAILED",
         "REJECTED",
         "REFUND_PENDING",
@@ -93,6 +95,11 @@ const paymentSchema = new mongoose.Schema(
       ],
       default: "INITIATED",
       index: true
+    },
+    paymentType: {
+      type: String,
+      enum: ["FULL", "ADVANCE", "INSTALLMENT", "BALANCE"],
+      default: "FULL"
     },
     verificationStatus: {
       type: String,
