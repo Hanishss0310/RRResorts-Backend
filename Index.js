@@ -11,22 +11,23 @@ const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
+const { validateJwtConfig } = require("./config/jwt");
 
 // =========================================================================
-// 1. CONFIGURATION (FROM ENVIRONMENT WITH SAFE DEFAULTS)
+// 1. CONFIGURATION (FROM ENVIRONMENT WITH SAFE VALIDATION)
 // =========================================================================
+validateJwtConfig();
+
 const PORT = process.env.PORT || 5002;
 const MONGO_URI = process.env.MONGO_URI || "mongodb://localhost:27017/rr_coorg_holidays";
-const JWT_SECRET = process.env.JWT_SECRET || "rr_coorg_holidays_secret_key_2026_jwt_token";
 const GOOGLE_CLIENT_ID =
   process.env.GOOGLE_CLIENT_ID ||
   "1028392182910-rrcoorgholidays.apps.googleusercontent.com";
 
-process.env.JWT_SECRET = JWT_SECRET;
 process.env.GOOGLE_CLIENT_ID = GOOGLE_CLIENT_ID;
 
 const app = express();
-app.enable("trust proxy");
+app.set("trust proxy", 1);
 
 // =========================================================================
 // 2. SECURITY & MIDDLEWARES
@@ -221,12 +222,21 @@ app.use("/api/admin/reports", dashboardRoutes);
 app.use("/api/admin/settings", settingsRoutes);
 app.use("/api/admin/audit-logs", auditRoutes);
 
-// Category shortcuts
-app.use("/api/villas", (req, res, next) => { req.query.category = "villa"; propertyRoutes(req, res, next); });
-app.use("/api/resorts", (req, res, next) => { req.query.category = "resort"; propertyRoutes(req, res, next); });
-app.use("/api/cottages", (req, res, next) => { req.query.category = "cottage"; propertyRoutes(req, res, next); });
-app.use("/api/lodges", (req, res, next) => { req.query.category = "lodge"; propertyRoutes(req, res, next); });
-app.use("/api/rent-house", (req, res, next) => { req.query.category = "renthouse"; propertyRoutes(req, res, next); });
+// Category shortcuts (mounted cleanly once per route path)
+const CATEGORY_SHORTCUTS = [
+  { path: "/api/villas", category: "villa" },
+  { path: "/api/resorts", category: "resort" },
+  { path: "/api/cottages", category: "cottage" },
+  { path: "/api/lodges", category: "lodge" },
+  { path: "/api/rent-house", category: "renthouse" }
+];
+
+for (const { path: shortcutPath, category } of CATEGORY_SHORTCUTS) {
+  app.use(shortcutPath, (req, res, next) => {
+    req.query = { ...req.query, category };
+    return propertyRoutes(req, res, next);
+  });
+}
 
 // Health check endpoint
 app.get("/api/health", (req, res) => {
@@ -279,14 +289,24 @@ app.get("/", (req, res) => {
 const { provisionOwnerAccounts } = require("./services/ownerProvision");
 
 // =========================================================================
-// 5. DATABASE SEEDER (RUNS ONCE IF COLLECTIONS ARE EMPTY)
+// 5. DATABASE SEEDER (IDEMPOTENT & ISOLATED PER SECTION)
 // =========================================================================
-async function seedInitialDatabase() {
+async function runSeedStep(label, fn) {
   try {
-    // 0. Provision Owner Accounts
-    await provisionOwnerAccounts();
+    await fn();
+  } catch (err) {
+    console.warn(`⚠️ Seeder step [${label}] notice:`, err.message);
+  }
+}
 
-    // A. Seed Properties if empty
+async function seedInitialDatabase() {
+  // 0. Provision Owner Accounts
+  await runSeedStep("Owner Accounts", async () => {
+    await provisionOwnerAccounts();
+  });
+
+  // A. Seed Properties if empty
+  await runSeedStep("Properties", async () => {
     const propertyCount = await Property.countDocuments();
     if (propertyCount === 0) {
       console.log("🌱 Seeding initial luxury properties with complete Kodava details...");
@@ -622,11 +642,31 @@ async function seedInitialDatabase() {
         }
       ];
 
-      await Property.insertMany(seedProperties);
-      console.log(`✅ Seeded ${seedProperties.length} initial luxury properties.`);
+      let seededPropCount = 0;
+      for (const sp of seedProperties) {
+        try {
+          const baseSlug = Property.toSlug(sp.slug || sp.name || sp.propertyId);
+          const existing = await Property.findOne({
+            $or: [{ propertyId: sp.propertyId }, ...(baseSlug ? [{ slug: baseSlug }] : [])]
+          }).select("_id").lean();
+          if (existing) continue;
+          const uniqueSlug = await Property.generateUniqueSlug(sp.slug || sp.name || sp.propertyId);
+          await Property.create({ ...sp, slug: uniqueSlug });
+          seededPropCount += 1;
+        } catch (propSeedErr) {
+          if (propSeedErr && propSeedErr.code === 11000) {
+            console.warn(`Skipped duplicate seed property (${sp.propertyId}):`, propSeedErr.message);
+          } else {
+            console.warn(`Failed seed property (${sp.propertyId}):`, propSeedErr.message);
+          }
+        }
+      }
+      console.log(`✅ Seeded ${seededPropCount} initial luxury properties.`);
     }
+  });
 
-    // B. Seed Default Admin & Demo Users if empty
+  // B. Seed Default Admin & Demo Users if empty
+  await runSeedStep("Users", async () => {
     const userCount = await User.countDocuments();
     if (userCount === 0) {
       console.log("🌱 Seeding demo users...");
@@ -668,8 +708,10 @@ async function seedInitialDatabase() {
       await User.insertMany(demoUsers);
       console.log(`✅ Seeded ${demoUsers.length} initial users.`);
     }
+  });
 
-    // C. Seed Initial Bookings if empty
+  // C. Seed Initial Bookings if empty
+  await runSeedStep("Bookings", async () => {
     const bookingCount = await Booking.countDocuments();
     if (bookingCount === 0) {
       console.log("🌱 Seeding sample guest bookings...");
@@ -769,8 +811,10 @@ async function seedInitialDatabase() {
       await Booking.insertMany(sampleBookings);
       console.log(`✅ Seeded ${sampleBookings.length} initial bookings.`);
     }
+  });
 
-    // D. Seed Rooms if empty
+  // D. Seed Rooms if empty
+  await runSeedStep("Rooms", async () => {
     const roomCount = await Room.countDocuments();
     if (roomCount === 0) {
       console.log("🌱 Seeding initial rooms inventory...");
@@ -791,8 +835,10 @@ async function seedInitialDatabase() {
       await Room.insertMany(sampleRooms);
       console.log(`✅ Seeded ${sampleRooms.length} initial rooms.`);
     }
+  });
 
-    // E. Seed Staff if empty
+  // E. Seed Staff if empty
+  await runSeedStep("Staff", async () => {
     const staffCount = await Staff.countDocuments();
     if (staffCount === 0) {
       console.log("🌱 Seeding staff members...");
@@ -831,8 +877,10 @@ async function seedInitialDatabase() {
       await Staff.insertMany(sampleStaff);
       console.log(`✅ Seeded ${sampleStaff.length} initial staff members.`);
     }
+  });
 
-    // F. Seed Settings if empty
+  // F. Seed Settings if empty
+  await runSeedStep("Settings", async () => {
     const settingCount = await Setting.countDocuments();
     if (settingCount === 0) {
       console.log("🌱 Seeding default business settings...");
@@ -851,40 +899,46 @@ async function seedInitialDatabase() {
       await defaultSetting.save();
       console.log("✅ Seeded default settings.");
     }
+  });
 
-    // G. Seed Payments if empty
+  // G. Seed Payments if empty
+  await runSeedStep("Payments", async () => {
     const paymentCount = await Payment.countDocuments();
     if (paymentCount === 0) {
       console.log("🌱 Seeding sample payments...");
       const samplePayments = [
         {
+          paymentId: "PAY-894201",
           transactionId: "TXN-894201",
           bookingId: "BK10294",
           propertyName: "Annapurna Resort & Luxury Sanctuary",
           guestName: "Hanish S.S Gowda",
           guestEmail: "hanish.gowda@example.com",
           amount: 32928,
-          method: "UPI",
-          status: "Success",
-          date: new Date()
+          paymentMethod: "ONLINE_UPI",
+          paymentStatus: "PAID",
+          createdAt: new Date()
         },
         {
+          paymentId: "PAY-894202",
           transactionId: "TXN-894202",
           bookingId: "BK10310",
           propertyName: "Evolve Back Luxury Plantation Resort",
           guestName: "Bopanna Muthappa",
           guestEmail: "bopanna.m@example.com",
           amount: 65744,
-          method: "Credit Card",
-          status: "Success",
-          date: new Date(Date.now() - 86400000)
+          paymentMethod: "CREDIT_CARD",
+          paymentStatus: "PAID",
+          createdAt: new Date(Date.now() - 86400000)
         }
       ];
       await Payment.insertMany(samplePayments);
       console.log(`✅ Seeded ${samplePayments.length} initial payments.`);
     }
+  });
 
-    // H. Seed Support Tickets if empty
+  // H. Seed Support Tickets if empty
+  await runSeedStep("Support Tickets", async () => {
     const ticketCount = await SupportTicket.countDocuments();
     if (ticketCount === 0) {
       console.log("🌱 Seeding initial guest support tickets...");
@@ -943,8 +997,10 @@ async function seedInitialDatabase() {
       await SupportTicket.insertMany(sampleTickets);
       console.log(`✅ Seeded ${sampleTickets.length} support tickets.`);
     }
+  });
 
-    // I. Seed Notifications if empty
+  // I. Seed Notifications if empty
+  await runSeedStep("Notifications", async () => {
     const notifCount = await Notification.countDocuments();
     if (notifCount === 0) {
       console.log("🌱 Seeding initial notifications...");
@@ -980,8 +1036,10 @@ async function seedInitialDatabase() {
       await Notification.insertMany(sampleNotifications);
       console.log(`✅ Seeded ${sampleNotifications.length} notifications.`);
     }
+  });
 
-    // J. Seed Reviews if empty
+  // J. Seed Reviews if empty
+  await runSeedStep("Reviews", async () => {
     const reviewCount = await Review.countDocuments();
     if (reviewCount === 0) {
       console.log("🌱 Seeding initial reviews...");
@@ -1011,8 +1069,10 @@ async function seedInitialDatabase() {
       await Review.insertMany(sampleReviews);
       console.log(`✅ Seeded ${sampleReviews.length} reviews.`);
     }
+  });
 
-    // K. Seed Coupons if empty
+  // K. Seed Coupons if empty
+  await runSeedStep("Coupons", async () => {
     const couponCount = await Coupon.countDocuments();
     if (couponCount === 0) {
       console.log("🌱 Seeding initial promotion coupons...");
@@ -1056,37 +1116,45 @@ async function seedInitialDatabase() {
       await Coupon.insertMany(sampleCoupons);
       console.log(`✅ Seeded ${sampleCoupons.length} promotional coupons.`);
     }
+  });
 
-    // L. Migrate and ensure slugs & categories for all properties in DB
+  // L. Migrate and ensure unique slugs & categories for all properties in DB
+  await runSeedStep("Property Slug & Category Migration", async () => {
     const allExistingProps = await Property.find();
     for (const prop of allExistingProps) {
-      let changed = false;
-      if (!prop.slug) {
-        prop.slug = prop.name
-          .toLowerCase()
-          .trim()
-          .replace(/[^\w\s-]/g, "")
-          .replace(/[\s_-]+/g, "-");
-        changed = true;
-      }
-      if (!prop.category) {
-        prop.category =
-          prop.name.toLowerCase().includes("villa") || (prop.type && prop.type.toLowerCase().includes("villa"))
-            ? "villa"
-            : "resort";
-        changed = true;
-      }
-      if (!prop.status) {
-        prop.status = "published";
-        changed = true;
-      }
-      if (changed) {
-        await prop.save();
+      try {
+        let changed = false;
+        if (!prop.slug) {
+          prop.slug = await Property.generateUniqueSlug(prop.name || prop.propertyId, prop._id);
+          changed = true;
+        }
+        if (!prop.category) {
+          const propName = (prop.name || "").toLowerCase();
+          const propType = (prop.type || "").toLowerCase();
+          prop.category = propName.includes("villa") || propType.includes("villa") ? "villa" : "resort";
+          changed = true;
+        }
+        if (!prop.status) {
+          prop.status = "published";
+          changed = true;
+        }
+        if (changed) {
+          await prop.save();
+        }
+      } catch (propErr) {
+        if (propErr && propErr.code === 11000) {
+          console.warn(`Slug migration duplicate skipped for ${prop.propertyId}:`, propErr.message);
+        } else {
+          console.warn(`Property migration notice for ${prop.propertyId}:`, propErr.message);
+        }
       }
     }
+  });
 
-    // M. Ensure Villa, Cottage, Lodge categories are seeded if property count < 6
-    if (allExistingProps.length < 6) {
+  // M. Ensure Villa, Cottage, Lodge categories are seeded if property count < 6
+  await runSeedStep("Extra Category Properties", async () => {
+    const currentPropertyCount = await Property.countDocuments();
+    if (currentPropertyCount < 6) {
       console.log("🌱 Seeding complementary luxury villas, cottages, and lodges...");
       const extraProperties = [
         {
@@ -1194,17 +1262,29 @@ async function seedInitialDatabase() {
         }
       ];
 
+      let addedExtra = 0;
       for (const ep of extraProperties) {
-        const exists = await Property.findOne({ propertyId: ep.propertyId });
-        if (!exists) {
-          await Property.create(ep);
+        try {
+          const baseSlug = Property.toSlug(ep.slug || ep.name || ep.propertyId);
+          const exists = await Property.findOne({
+            $or: [{ propertyId: ep.propertyId }, ...(baseSlug ? [{ slug: baseSlug }] : [])]
+          }).select("_id").lean();
+          if (!exists) {
+            const uniqueSlug = await Property.generateUniqueSlug(ep.slug || ep.name || ep.propertyId);
+            await Property.create({ ...ep, slug: uniqueSlug });
+            addedExtra += 1;
+          }
+        } catch (epErr) {
+          if (epErr && epErr.code === 11000) {
+            console.warn(`Skipped duplicate extra property (${ep.propertyId}):`, epErr.message);
+          } else {
+            console.warn(`Extra property seed notice (${ep.propertyId}):`, epErr.message);
+          }
         }
       }
-      console.log("✅ Seeded additional luxury properties for all categories.");
+      console.log(`✅ Extra category property seeding complete (${addedExtra} added).`);
     }
-  } catch (seedErr) {
-    console.warn("Seeding notice:", seedErr.message);
-  }
+  });
 }
 
 // =========================================================================

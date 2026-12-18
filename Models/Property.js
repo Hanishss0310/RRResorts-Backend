@@ -326,15 +326,38 @@ const propertySchema = new mongoose.Schema(
   }
 );
 
-// Auto-generate slug and synchronize pricing before saving
-propertySchema.pre("save", function (next) {
+// URL-friendly slug normalizer
+function toSlug(input) {
+  return String(input || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^\w\s-]/g, "")
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+// Auto-generate unique slug and synchronize pricing before saving
+propertySchema.pre("save", async function (next) {
   if (!this.slug && this.name) {
-    this.slug = this.name
-      .toLowerCase()
-      .trim()
-      .replace(/[^\w\s-]/g, "")
-      .replace(/[\s_-]+/g, "-")
-      .replace(/^-+|-+$/g, "");
+    const baseSlug = toSlug(this.name) || toSlug(this.propertyId) || `property-${Date.now()}`;
+    let candidate = baseSlug;
+    let counter = 2;
+    const PropertyModel = this.constructor;
+    while (
+      await PropertyModel.exists({
+        slug: candidate,
+        _id: { $ne: this._id }
+      })
+    ) {
+      candidate = `${baseSlug}-${counter}`;
+      counter += 1;
+    }
+    this.slug = candidate;
+  } else if (this.slug) {
+    const normalized = toSlug(this.slug);
+    if (normalized) {
+      this.slug = normalized;
+    }
   }
 
   // Keep basePrice and pricePerNight synchronized
@@ -350,5 +373,23 @@ propertySchema.pre("save", function (next) {
 
   next();
 });
+
+propertySchema.statics.toSlug = toSlug;
+
+propertySchema.statics.generateUniqueSlug = async function (baseText, excludeId = null) {
+  const baseSlug = toSlug(baseText) || `property-${Date.now()}`;
+  let candidate = baseSlug;
+  let counter = 2;
+  while (
+    await this.exists({
+      slug: candidate,
+      ...(excludeId ? { _id: { $ne: excludeId } } : {})
+    })
+  ) {
+    candidate = `${baseSlug}-${counter}`;
+    counter += 1;
+  }
+  return candidate;
+};
 
 module.exports = mongoose.model("Property", propertySchema);

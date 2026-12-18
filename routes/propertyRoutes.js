@@ -65,10 +65,11 @@ router.get("/", async (req, res) => {
       query.isDeleted = { $ne: true };
     }
 
+    const andConditions = [];
     if (city && city !== "all" && city !== "ALL" && city !== "All Cities") {
       const cityRegex = new RegExp(`^${city}$`, "i");
       const locRegex = new RegExp(city, "i");
-      query.$or = [{ city: cityRegex }, { location: locRegex }];
+      andConditions.push({ $or: [{ city: cityRegex }, { location: locRegex }] });
     }
 
     if (active !== undefined && active !== "" && active !== "all") {
@@ -97,7 +98,11 @@ router.get("/", async (req, res) => {
 
     if (search) {
       const regex = new RegExp(search, "i");
-      query.$or = [{ name: regex }, { location: regex }, { description: regex }, { subtitle: regex }, { slug: regex }];
+      andConditions.push({ $or: [{ name: regex }, { location: regex }, { description: regex }, { subtitle: regex }, { slug: regex }] });
+    }
+
+    if (andConditions.length > 0) {
+      query.$and = andConditions;
     }
 
     if (minPrice || maxPrice) {
@@ -224,12 +229,27 @@ router.post("/", async (req, res) => {
       }
     }
 
-    const slug = (body.slug || body.name)
-      .toLowerCase()
-      .trim()
-      .replace(/[^\w\s-]/g, "")
-      .replace(/[\s_-]+/g, "-")
-      .replace(/^-+|-+$/g, "");
+    const explicitRawSlug = body.slug !== undefined && body.slug !== null ? String(body.slug).trim() : "";
+    let slug;
+    if (explicitRawSlug) {
+      slug = Property.toSlug(explicitRawSlug);
+      if (!slug) {
+        return res.status(400).json({
+          success: false,
+          message: "Provided slug is invalid. Use alphanumeric characters and hyphens."
+        });
+      }
+      const existingBySlug = await Property.findOne({ slug }).select("_id propertyId slug").lean();
+      if (existingBySlug) {
+        return res.status(409).json({
+          success: false,
+          code: "DUPLICATE_SLUG",
+          message: `A property with slug "${slug}" already exists.`
+        });
+      }
+    } else {
+      slug = await Property.generateUniqueSlug(body.name || propertyId);
+    }
 
     const basePrice = Number(body.basePrice || body.pricePerNight || 2500);
     const pricePerNight = Number(body.pricePerNight || body.basePrice || basePrice);
@@ -335,6 +355,17 @@ router.post("/", async (req, res) => {
     });
   } catch (err) {
     console.error("Create property error:", err);
+    if (err && err.code === 11000) {
+      const dupField = err.keyPattern ? Object.keys(err.keyPattern)[0] : "slug";
+      const dupVal = err.keyValue ? err.keyValue[dupField] : "";
+      return res.status(409).json({
+        success: false,
+        code: dupField === "slug" ? "DUPLICATE_SLUG" : "DUPLICATE_KEY",
+        message: dupField === "slug"
+          ? `A property with slug "${dupVal}" already exists.`
+          : `A property with this ${dupField} already exists.`
+      });
+    }
     return res.status(500).json({ success: false, message: err.message || "Failed to create property" });
   }
 });
@@ -353,12 +384,39 @@ router.put("/:id", async (req, res) => {
       return res.status(404).json({ success: false, message: `Property not found with ID: ${id}` });
     }
 
+    // Check explicit slug update before modifying property (exclude own _id)
+    if (body.slug !== undefined && body.slug !== null && String(body.slug).trim() !== "") {
+      const normalizedSlug = Property.toSlug(body.slug);
+      if (!normalizedSlug) {
+        return res.status(400).json({
+          success: false,
+          message: "Provided slug is invalid. Use alphanumeric characters and hyphens."
+        });
+      }
+      const conflictingProp = await Property.findOne({
+        slug: normalizedSlug,
+        _id: { $ne: property._id }
+      }).select("_id propertyId slug").lean();
+      if (conflictingProp) {
+        return res.status(409).json({
+          success: false,
+          code: "DUPLICATE_SLUG",
+          message: `Another property already uses the slug "${normalizedSlug}".`
+        });
+      }
+      property.slug = normalizedSlug;
+    }
+
     // Update fields
     Object.keys(body).forEach((key) => {
-      if (key !== "_id" && key !== "propertyId") {
+      if (key !== "_id" && key !== "propertyId" && key !== "slug") {
         property[key] = body[key];
       }
     });
+
+    if (!property.slug) {
+      property.slug = await Property.generateUniqueSlug(property.name || property.propertyId, property._id);
+    }
 
     if (!property.image && property.gallery && property.gallery.length > 0) {
       property.image = property.gallery[0];
@@ -462,6 +520,17 @@ router.put("/:id", async (req, res) => {
     });
   } catch (err) {
     console.error("Update property error:", err);
+    if (err && err.code === 11000) {
+      const dupField = err.keyPattern ? Object.keys(err.keyPattern)[0] : "slug";
+      const dupVal = err.keyValue ? err.keyValue[dupField] : "";
+      return res.status(409).json({
+        success: false,
+        code: dupField === "slug" ? "DUPLICATE_SLUG" : "DUPLICATE_KEY",
+        message: dupField === "slug"
+          ? `Another property already uses the slug "${dupVal}".`
+          : `Duplicate ${dupField} value already exists.`
+      });
+    }
     return res.status(500).json({ success: false, message: err.message || "Failed to update property" });
   }
 });

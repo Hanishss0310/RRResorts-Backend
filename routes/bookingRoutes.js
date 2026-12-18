@@ -8,6 +8,7 @@ const Payment = require("../Models/Payment");
 const Setting = require("../Models/Setting");
 const Notification = require("../Models/Notification");
 const AuditLog = require("../Models/AuditLog");
+const { getJwtSecret } = require("../config/jwt");
 const { calculateStayPrice } = require("../services/pricingEngine");
 const {
   sendBookingConfirmationEmail,
@@ -28,10 +29,7 @@ const tryAuthenticate = async (req, res, next) => {
       const jwt = require("jsonwebtoken");
       const User = require("../Models/User");
       const token = authHeader.split(" ")[1];
-      const decoded = jwt.verify(
-        token,
-        process.env.JWT_SECRET || "rr_coorg_holidays_secret_key_2026_jwt_token"
-      );
+      const decoded = jwt.verify(token, getJwtSecret());
       req.user = await User.findById(decoded.id);
     }
   } catch {}

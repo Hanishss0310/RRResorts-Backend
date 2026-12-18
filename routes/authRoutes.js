@@ -10,8 +10,9 @@ const AuditLog = require("../Models/AuditLog");
 const { generateAndSendOtp, verifyOtp } = require("../services/otpService");
 const { sendWelcomeEmail } = require("../services/emailService");
 
-// JWT secret & Google Client ID from environment or direct default config
-const JWT_SECRET = process.env.JWT_SECRET || "rr_coorg_holidays_secret_key_2026_jwt_token";
+const { getJwtSecret } = require("../config/jwt");
+
+// Google Client ID from environment or direct default config
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "1028392182910-rrcoorgholidays.apps.googleusercontent.com";
 
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
@@ -27,7 +28,7 @@ const authenticateUser = async (req, res, next) => {
     }
 
     const token = authHeader.split(" ")[1];
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, getJwtSecret());
     const user = await User.findById(decoded.id);
 
     if (!user) {
@@ -72,7 +73,7 @@ const generateToken = (user) => {
       role: user.role,
       name: user.name
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: "14d" }
   );
 };

@@ -3,6 +3,7 @@ const router = express.Router();
 const SupportTicket = require("../Models/SupportTicket");
 const Notification = require("../Models/Notification");
 const { authenticateUser } = require("./authRoutes");
+const { getJwtSecret } = require("../config/jwt");
 
 // Helper to extract user or optional authentication
 const tryAuthenticate = async (req, res, next) => {
@@ -12,7 +13,7 @@ const tryAuthenticate = async (req, res, next) => {
       const jwt = require("jsonwebtoken");
       const User = require("../Models/User");
       const token = authHeader.split(" ")[1];
-      const decoded = jwt.verify(token, process.env.JWT_SECRET || "rr_coorg_holidays_secret_key_2026_jwt_token");
+      const decoded = jwt.verify(token, getJwtSecret());
       req.user = await User.findById(decoded.id);
     }
   } catch {

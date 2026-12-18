@@ -99,21 +99,36 @@ async function seedDefaultStaffIfEmpty() {
       ];
 
       for (const item of defaults) {
-        await Staff.create(item);
-        // Also ensure User record exists
-        await User.findOneAndUpdate(
-          { email: item.email },
-          {
-            name: item.name,
-            email: item.email,
-            phone: item.phone,
-            role: item.role,
-            password: hashedPassword,
-            permissions: item.permissions,
-            isEmailVerified: true
-          },
-          { upsert: true }
-        );
+        try {
+          const existingStaff = await Staff.findOne({
+            $or: [{ staffId: item.staffId }, { email: item.email }]
+          }).lean();
+          if (!existingStaff) {
+            await Staff.create(item);
+          }
+          // Ensure User record exists without overwriting existing user data
+          await User.findOneAndUpdate(
+            { email: item.email },
+            {
+              $setOnInsert: {
+                name: item.name,
+                email: item.email,
+                phone: item.phone,
+                role: item.role,
+                password: hashedPassword,
+                permissions: item.permissions,
+                isEmailVerified: true
+              }
+            },
+            { upsert: true }
+          );
+        } catch (itemErr) {
+          if (itemErr && itemErr.code === 11000) {
+            console.warn(`Staff seed skipped duplicate record (${item.staffId} / ${item.email})`);
+          } else {
+            console.warn(`Staff seed error for ${item.email}:`, itemErr.message);
+          }
+        }
       }
     }
   } catch (err) {
