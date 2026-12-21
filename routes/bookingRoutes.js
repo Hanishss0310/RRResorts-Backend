@@ -45,6 +45,26 @@ function generateBookingReference() {
   return `RR-BK-${timestampPart}${randomStr}`;
 }
 
+/**
+ * Generate a guaranteed-unique BK booking ID
+ */
+async function generateUniqueBookingId(preferredId = null) {
+  if (preferredId && String(preferredId).trim()) {
+    const cleanPreferred = String(preferredId).trim();
+    const exists = await Booking.exists({ bookingId: cleanPreferred });
+    if (!exists) return cleanPreferred;
+  }
+
+  const count = await Booking.countDocuments();
+  let seq = 10400 + count + 1;
+  let candidate = `BK${seq}`;
+  while (await Booking.exists({ bookingId: candidate })) {
+    seq += 1;
+    candidate = `BK${seq}`;
+  }
+  return candidate;
+}
+
 // POST /api/bookings/calculate-price - Authoritative server-side price calculation
 router.post("/calculate-price", async (req, res) => {
   try {
@@ -460,10 +480,10 @@ router.post("/", tryAuthenticate, async (req, res) => {
       });
     }
 
-    // Prevent past date bookings
+    // Prevent past date bookings for public guests (frontdesk admins can log walk-ins/backdated entries)
     const todayStr = new Date().toISOString().split("T")[0];
     const checkInDateStr = new Date(body.checkIn).toISOString().split("T")[0];
-    if (checkInDateStr < todayStr) {
+    if (!isDeskBooking && checkInDateStr < todayStr) {
       return res.status(400).json({
         success: false,
         message: "Check-in date cannot be in the past."
@@ -539,19 +559,64 @@ router.post("/", tryAuthenticate, async (req, res) => {
         isCashPayment: isCash
       });
     } catch (calcErr) {
-      return res.status(400).json({ success: false, message: calcErr.message });
+      if (!isDeskBooking) {
+        return res.status(400).json({ success: false, message: calcErr.message });
+      }
+      // Frontdesk manual bookings allow custom occupancy / same-day stays using admin-provided pricing
+      const startD = new Date(body.checkIn);
+      const endD = new Date(body.checkOut);
+      if (isNaN(startD.getTime()) || isNaN(endD.getTime()) || endD < startD) {
+        return res.status(400).json({ success: false, message: "Invalid check-in or check-out date range." });
+      }
+      const deskNights = Math.max(1, Math.ceil((endD - startD) / 86400000) || 1);
+      const fallbackBase =
+        body.baseAmount !== undefined && body.baseAmount !== null
+          ? Number(body.baseAmount)
+          : (property.basePrice || property.pricePerNight || 2500) * deskNights * requestedRooms;
+      const fallbackTaxes =
+        body.taxes !== undefined && body.taxes !== null
+          ? Number(body.taxes)
+          : Number(body.gstAmount || 0);
+      const fallbackTotal =
+        body.totalAmount !== undefined && body.totalAmount !== null
+          ? Number(body.totalAmount)
+          : fallbackBase + fallbackTaxes;
+      calculated = {
+        nights: deskNights,
+        roomTypeId: body.roomTypeId || "",
+        planId: body.planId || "",
+        ratePlanName: body.ratePlan || "Frontdesk Custom Rate",
+        pricing: {
+          totalRoomCost: fallbackBase,
+          totalBaseRoomCost: fallbackBase,
+          mealTotal: 0,
+          taxes: fallbackTaxes,
+          cashSurcharge: 0,
+          discountAmount: 0,
+          appliedCoupon: null,
+          cashTotal: fallbackTotal,
+          onlineTotal: fallbackTotal
+        }
+      };
     }
 
-    // Generate unique non-guessable booking reference
+    // Generate unique booking reference & guaranteed-unique bookingId
     const bookingRef = generateBookingReference();
-    const count = await Booking.countDocuments();
-    const bookingId = body.bookingId || `BK${10400 + count + 1}`;
+    const bookingId = await generateUniqueBookingId(body.bookingId);
 
     const guestEmail = (body.guest.email || req.user?.email || "guest@example.com").toLowerCase().trim();
     const guestName = body.guest.name || req.user?.name || "Guest Traveler";
     const guestPhone = body.guest.phone || req.user?.phone || "";
 
-    const totalAmount = (isDeskBooking && body.totalAmount !== undefined && Number(body.totalAmount) > 0)
+    const hasExplicitDeskTotal =
+      isDeskBooking &&
+      body.totalAmount !== undefined &&
+      body.totalAmount !== null &&
+      body.totalAmount !== "" &&
+      !isNaN(Number(body.totalAmount)) &&
+      Number(body.totalAmount) >= 0;
+
+    const totalAmount = hasExplicitDeskTotal
       ? Number(body.totalAmount)
       : (isCash ? calculated.pricing.cashTotal : calculated.pricing.onlineTotal);
     const cashSurcharge = (isDeskBooking) ? 0 : (isCash ? calculated.pricing.cashSurcharge : 0);
@@ -601,7 +666,9 @@ router.post("/", tryAuthenticate, async (req, res) => {
       advanceAmount = paidAmount;
     }
 
-    const finalTotalAmount = (body.totalAmount !== undefined && body.totalAmount !== null && Number(body.totalAmount) > 0)
+    const finalTotalAmount = hasExplicitDeskTotal
+      ? Number(body.totalAmount)
+      : (body.totalAmount !== undefined && body.totalAmount !== null && Number(body.totalAmount) > 0)
       ? Number(body.totalAmount)
       : totalAmount;
     const pendingAmount = Math.max(0, finalTotalAmount - paidAmount);
@@ -677,38 +744,42 @@ router.post("/", tryAuthenticate, async (req, res) => {
 
     // Create payment record if paid online, manual advance paid, or pending verification
     if (paidAmount > 0 || initialPaymentStatus === "PENDING_VERIFICATION" || (isDeskBooking && remainingBalance > 0)) {
-      const txnId = body.transactionId || body.utrNumber || `TXN-${Date.now().toString().slice(-6)}`;
-      const isDeskAdvance = isDeskBooking && paidAmount > 0 && remainingBalance > 0;
-      const paymentStatusForRecord =
-        paidAmount > 0
-          ? (isDeskBooking ? "PAID" : initialPaymentStatus)
-          : (initialPaymentStatus === "CASH_PENDING" ? "CASH_PENDING" : initialPaymentStatus);
-      const paymentRecord = new Payment({
-        paymentId: `PAY-${newBooking.bookingId}-${Date.now().toString().slice(-4)}`,
-        transactionId: txnId,
-        utrNumber: body.utrNumber || txnId,
-        payerUpiId: body.payerUpiId || "",
-        screenshotUrl: body.paymentScreenshotUrl || body.screenshotUrl || "",
-        bookingId: newBooking.bookingId,
-        propertyName: newBooking.propertyName,
-        guestName,
-        guestEmail,
-        guestPhone,
-        amount: paidAmount > 0 ? paidAmount : finalTotalAmount,
-        paymentMethod: newBooking.paymentMethod,
-        gateway: isDeskBooking ? (isCash ? "CASH" : "MANUAL") : (isCash ? "CASH" : "DIRECT_UPI"),
-        paymentType: paidAmount === 0 ? "FULL" : (remainingBalance > 0 ? "ADVANCE" : "FULL"),
-        paymentStatus: paymentStatusForRecord,
-        verificationStatus: paidAmount > 0 && isDeskBooking ? "VERIFIED" : (initialPaymentStatus === "PAID" ? "VERIFIED" : "PENDING"),
-        verifiedBy: isDeskBooking && paidAmount > 0 ? (req.user?.name || "Admin Frontdesk") : null,
-        verifiedAt: isDeskBooking && paidAmount > 0 ? new Date() : null,
-        verificationNotes: isDeskAdvance
-          ? `Advance payment of ₹${paidAmount.toLocaleString("en-IN")} received at frontdesk. Remaining balance: ₹${remainingBalance.toLocaleString("en-IN")}.`
-          : (isDeskBooking && paidAmount > 0 ? "Full payment collected at frontdesk." : ""),
-        razorpayOrderId: body.razorpayOrderId || "",
-        razorpayPaymentId: body.razorpayPaymentId || ""
-      });
-      await paymentRecord.save();
+      try {
+        const txnId = body.transactionId || body.utrNumber || `TXN-${Date.now().toString().slice(-6)}`;
+        const isDeskAdvance = isDeskBooking && paidAmount > 0 && remainingBalance > 0;
+        const paymentStatusForRecord =
+          paidAmount > 0
+            ? (isDeskBooking ? "PAID" : initialPaymentStatus)
+            : (initialPaymentStatus === "CASH_PENDING" ? "CASH_PENDING" : initialPaymentStatus);
+        const paymentRecord = new Payment({
+          paymentId: `PAY-${newBooking.bookingId}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`,
+          transactionId: txnId,
+          utrNumber: body.utrNumber || txnId,
+          payerUpiId: body.payerUpiId || "",
+          screenshotUrl: body.paymentScreenshotUrl || body.screenshotUrl || "",
+          bookingId: newBooking.bookingId,
+          propertyName: newBooking.propertyName,
+          guestName,
+          guestEmail,
+          guestPhone,
+          amount: paidAmount > 0 ? paidAmount : finalTotalAmount,
+          paymentMethod: newBooking.paymentMethod,
+          gateway: isDeskBooking ? (isCash ? "CASH" : "MANUAL") : (isCash ? "CASH" : "DIRECT_UPI"),
+          paymentType: paidAmount === 0 ? "FULL" : (remainingBalance > 0 ? "ADVANCE" : "FULL"),
+          paymentStatus: paymentStatusForRecord,
+          verificationStatus: paidAmount > 0 && isDeskBooking ? "VERIFIED" : (initialPaymentStatus === "PAID" ? "VERIFIED" : "PENDING"),
+          verifiedBy: isDeskBooking && paidAmount > 0 ? (req.user?.name || "Admin Frontdesk") : null,
+          verifiedAt: isDeskBooking && paidAmount > 0 ? new Date() : null,
+          verificationNotes: isDeskAdvance
+            ? `Advance payment of ₹${paidAmount.toLocaleString("en-IN")} received at frontdesk. Remaining balance: ₹${remainingBalance.toLocaleString("en-IN")}.`
+            : (isDeskBooking && paidAmount > 0 ? "Full payment collected at frontdesk." : ""),
+          razorpayOrderId: body.razorpayOrderId || "",
+          razorpayPaymentId: body.razorpayPaymentId || ""
+        });
+        await paymentRecord.save();
+      } catch (paySaveErr) {
+        console.warn("Booking payment ledger save notice:", paySaveErr.message);
+      }
     }
 
     // Trigger Notification for Admin
