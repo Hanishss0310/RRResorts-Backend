@@ -1417,4 +1417,63 @@ router.put("/:id/assign-room", tryAuthenticate, async (req, res) => {
   }
 });
 
+// DELETE /api/bookings/:id - Permanently delete a booking record (Admin/Staff)
+router.delete("/:id", tryAuthenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (req.user && req.user.role === "user") {
+      return res.status(403).json({ success: false, message: "Unauthorized to delete reservations" });
+    }
+
+    const booking = await Booking.findOne({
+      $or: [
+        { bookingId: id },
+        { bookingRef: id },
+        ...(id.match(/^[0-9a-fA-F]{24}$/) ? [{ _id: id }] : [])
+      ]
+    });
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    await Booking.findByIdAndDelete(booking._id);
+
+    // Clean up associated payment ledger records and free any assigned room
+    try {
+      await Payment.deleteMany({ bookingId: booking.bookingId });
+    } catch {}
+
+    try {
+      await Room.updateMany(
+        { currentBookingId: booking.bookingId },
+        { $set: { status: "Available", currentGuest: null, currentBookingId: null } }
+      );
+    } catch {}
+
+    try {
+      await AuditLog.create({
+        action: "BOOKING_DELETED",
+        performedBy: req.user?.email || "Admin",
+        targetType: "Booking",
+        targetId: booking.bookingId,
+        details: {
+          propertyName: booking.propertyName,
+          guestName: booking.guest?.name
+        }
+      });
+    } catch {}
+
+    return res.status(200).json({
+      success: true,
+      message: `Booking #${booking.bookingId} deleted successfully.`,
+      bookingId: booking.bookingId
+    });
+  } catch (err) {
+    console.error("Delete booking error:", err);
+    return res.status(500).json({ success: false, message: err.message || "Failed to delete booking" });
+  }
+});
+
 module.exports = router;

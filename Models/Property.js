@@ -65,7 +65,8 @@ const propertySchema = new mongoose.Schema(
     },
     category: {
       type: String,
-      enum: ["resort", "villa", "cottage", "lodge", "renthouse", "luxury"],
+      lowercase: true,
+      trim: true,
       default: "resort",
       index: true
     },
@@ -213,7 +214,9 @@ const propertySchema = new mongoose.Schema(
     },
     basePrice: {
       type: Number,
-      default: 2500,
+      default: function () {
+        return this.pricePerNight !== undefined && this.pricePerNight !== null ? this.pricePerNight : 2500;
+      },
       min: 0
     },
     additionalAdultPrice: {

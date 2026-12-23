@@ -16,23 +16,33 @@ function toDateStr(d) {
   return d.toISOString().split("T")[0];
 }
 
+function parseUtcDate(dateInput) {
+  const str = toDateStr(dateInput);
+  const parts = str.split("-").map(Number);
+  if (parts.length === 3 && parts.every((n) => !isNaN(n))) {
+    return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  }
+  const parsed = new Date(dateInput);
+  return parsed;
+}
+
 /**
- * Calculate dates between checkIn and checkOut
+ * Calculate dates between checkIn and checkOut (UTC calendar-safe)
  */
 function getDatesInRange(startDateStr, endDateStr) {
   const dates = [];
-  const start = new Date(startDateStr);
-  const end = new Date(endDateStr);
+  const start = parseUtcDate(startDateStr);
+  const end = parseUtcDate(endDateStr);
 
   // Validate dates
   if (isNaN(start.getTime()) || isNaN(end.getTime()) || start >= end) {
     throw new Error("Invalid check-in or check-out date range.");
   }
 
-  const current = new Date(start);
+  const current = new Date(start.getTime());
   while (current < end) {
-    dates.push(new Date(current));
-    current.setDate(current.getDate() + 1);
+    dates.push(new Date(current.getTime()));
+    current.setUTCDate(current.getUTCDate() + 1);
   }
   return dates;
 }
@@ -61,7 +71,8 @@ function normalizeRoomPlans(plans, fallbackPrice = 2500) {
     return plans.map((p, idx) => ({
       id: p.id || `plan_${idx + 1}`,
       name: (p.name && String(p.name).trim()) || `Plan ${idx + 1}`,
-      price: Number(p.price ?? fallbackPrice)
+      price: Number(p.price ?? fallbackPrice),
+      weekendPrice: p.weekendPrice !== undefined && p.weekendPrice !== null && p.weekendPrice !== "" ? Number(p.weekendPrice) : 0
     }));
   }
   if (plans && typeof plans === "object") {
@@ -70,10 +81,37 @@ function normalizeRoomPlans(plans, fallbackPrice = 2500) {
       .map(([key, val], idx) => ({
         id: val.id || key || `plan_${idx + 1}`,
         name: (val.name && String(val.name).trim()) || (key === "withBreakfast" ? "Room with Breakfast" : key === "roomOnly" ? "Room Only" : key),
-        price: Number(val.price ?? fallbackPrice)
+        price: Number(val.price ?? fallbackPrice),
+        weekendPrice: val.weekendPrice !== undefined && val.weekendPrice !== null && val.weekendPrice !== "" ? Number(val.weekendPrice) : 0
       }));
   }
   return [];
+}
+
+/**
+ * Resolve nightly weekend rate consistently across property & room plans
+ */
+function resolveWeekendNightlyRate({ property, matchedPlan, basePricePerNight }) {
+  const planWeekend = matchedPlan ? Number(matchedPlan.weekendPrice || 0) : 0;
+  if (planWeekend > 0) {
+    return planWeekend;
+  }
+
+  const propertyWeekend = Number(property.weekendPrice || 0);
+  if (propertyWeekend > 0) {
+    const propertyBase = Number(property.basePrice || property.pricePerNight || basePricePerNight);
+    if (!matchedPlan || basePricePerNight === propertyBase || propertyBase <= 0) {
+      return propertyWeekend;
+    }
+    return Math.round(basePricePerNight * (propertyWeekend / propertyBase));
+  }
+
+  const weekendMultiplier = Number(property.weekendMultiplier);
+  if (!isNaN(weekendMultiplier) && weekendMultiplier > 1) {
+    return Math.round(basePricePerNight * weekendMultiplier);
+  }
+
+  return basePricePerNight;
 }
 
 /**
@@ -175,8 +213,6 @@ async function calculateStayPrice({
   const additionalAdultPrice = property.additionalAdultPrice !== undefined ? property.additionalAdultPrice : 500;
   const additionalChildPrice = property.additionalChildPrice !== undefined ? property.additionalChildPrice : 300;
   const extraBedPrice = property.extraBedPrice !== undefined ? property.extraBedPrice : 400;
-  const weekendMultiplier = property.weekendMultiplier || 1.0;
-  const weekendFixedPrice = Number(property.weekendPrice) || 0;
   const seasonalRates = property.seasonalRates || [];
 
   // 2. Generate each night in stay and compute nightly rate
@@ -184,11 +220,13 @@ async function calculateStayPrice({
   const nightsCount = stayDates.length;
 
   let totalBaseRoomCostPaise = 0;
+  let weekdayNights = 0;
+  let weekendNights = 0;
   const nightBreakdown = [];
 
   for (const dateObj of stayDates) {
     const dateStr = toDateStr(dateObj);
-    const dayOfWeek = dateObj.getDay(); // 0 = Sun, 5 = Fri, 6 = Sat
+    const dayOfWeek = dateObj.getUTCDay(); // 0 = Sun, 5 = Fri, 6 = Sat
     const isWeekend = dayOfWeek === 5 || dayOfWeek === 6;
 
     let nightRate = basePricePerNight;
@@ -202,14 +240,18 @@ async function calculateStayPrice({
     if (matchedSeason && matchedSeason.pricePerNight) {
       nightRate = matchedSeason.pricePerNight;
       rateType = `seasonal (${matchedSeason.name || "Special Season"})`;
-    } else if (isWeekend && (weekendFixedPrice > basePricePerNight || weekendMultiplier > 1)) {
-      if (weekendFixedPrice > basePricePerNight) {
-        nightRate = weekendFixedPrice;
-        rateType = "weekend";
-      } else if (weekendMultiplier > 1) {
-        nightRate = Math.round(basePricePerNight * weekendMultiplier);
-        rateType = "weekend";
-      }
+      weekdayNights += 1;
+    } else if (isWeekend) {
+      const resolvedWeekend = resolveWeekendNightlyRate({
+        property,
+        matchedPlan,
+        basePricePerNight
+      });
+      nightRate = resolvedWeekend;
+      rateType = resolvedWeekend !== basePricePerNight ? "weekend" : "standard";
+      weekendNights += 1;
+    } else {
+      weekdayNights += 1;
     }
 
     const roomRateForNight = nightRate * rooms;
@@ -393,6 +435,10 @@ async function calculateStayPrice({
     },
     pricing: {
       basePricePerNight,
+      effectiveNightlyAvg: nightsCount > 0 ? Math.round(totalBaseRoomCost / (nightsCount * rooms)) : basePricePerNight,
+      weekdayNights,
+      weekendNights,
+      weekendApplied: nightBreakdown.some((n) => n.rateType === "weekend"),
       totalBaseRoomCost,
       totalRoomCost: totalBaseRoomCost + totalExtraGuestCharges,
       nightBreakdown,

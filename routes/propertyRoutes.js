@@ -4,6 +4,88 @@ const Property = require("../Models/Property");
 const AuditLog = require("../Models/AuditLog");
 const City = require("../Models/City");
 const Room = require("../Models/Room");
+const PropertyOption = require("../Models/PropertyOption");
+
+const DEFAULT_PROPERTY_CATEGORIES = [
+  { value: "resort", label: "Luxury Resort (Shown in Resorts Catalog)", isDefault: true },
+  { value: "villa", label: "Private Luxury Villa (Shown in Villas Catalog)", isDefault: true },
+  { value: "cottage", label: "Estate Cottage", isDefault: true },
+  { value: "luxury", label: "Luxury Estate", isDefault: true },
+  { value: "lodge", label: "Eco Lodge", isDefault: true },
+  { value: "renthouse", label: "Rent House / Homestay", isDefault: true }
+];
+
+const DEFAULT_PROPERTY_TYPES = [
+  { value: "Luxury Resort", label: "Luxury Resort", isDefault: true },
+  { value: "Mountain Resort", label: "Mountain Resort", isDefault: true },
+  { value: "Private Villa", label: "Private Villa", isDefault: true },
+  { value: "Forest Villa", label: "Forest Villa", isDefault: true },
+  { value: "Estate Cottage", label: "Estate Cottage", isDefault: true },
+  { value: "Homestay / Estate", label: "Homestay / Estate", isDefault: true }
+];
+
+async function ensureDefaultPropertyOptions() {
+  try {
+    const existingCount = await PropertyOption.countDocuments();
+    if (existingCount === 0) {
+      const seedDocs = [
+        ...DEFAULT_PROPERTY_CATEGORIES.map((c) => ({ kind: "category", ...c })),
+        ...DEFAULT_PROPERTY_TYPES.map((t) => ({ kind: "type", ...t }))
+      ];
+      for (const doc of seedDocs) {
+        await PropertyOption.updateOne(
+          { kind: doc.kind, value: doc.value },
+          { $setOnInsert: doc },
+          { upsert: true }
+        ).catch(() => {});
+      }
+    }
+
+    // Ensure any custom categories/types already stored on Property docs are also listed
+    const [propCategories, propTypes] = await Promise.all([
+      Property.distinct("category", { isDeleted: { $ne: true } }),
+      Property.distinct("type", { isDeleted: { $ne: true } })
+    ]);
+
+    for (const cat of propCategories) {
+      const clean = cat ? String(cat).trim().toLowerCase() : "";
+      if (!clean) continue;
+      await PropertyOption.updateOne(
+        { kind: "category", value: clean },
+        {
+          $setOnInsert: {
+            kind: "category",
+            value: clean,
+            label: clean.replace(/-/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase()),
+            isDefault: false,
+            active: true
+          }
+        },
+        { upsert: true }
+      ).catch(() => {});
+    }
+
+    for (const t of propTypes) {
+      const clean = t ? String(t).trim() : "";
+      if (!clean) continue;
+      await PropertyOption.updateOne(
+        { kind: "type", value: clean },
+        {
+          $setOnInsert: {
+            kind: "type",
+            value: clean,
+            label: clean,
+            isDefault: false,
+            active: true
+          }
+        },
+        { upsert: true }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.warn("ensureDefaultPropertyOptions notice:", err.message);
+  }
+}
 
 // Normalize rate plans within a roomType (supports both Array and legacy Object formats)
 function normalizeRoomPlans(plans, fallbackPrice = 2500) {
@@ -13,6 +95,7 @@ function normalizeRoomPlans(plans, fallbackPrice = 2500) {
       name: (p.name && String(p.name).trim()) || `Plan ${idx + 1}`,
       badge: p.badge !== undefined ? String(p.badge) : "",
       price: Number(p.price ?? fallbackPrice),
+      weekendPrice: p.weekendPrice !== undefined && p.weekendPrice !== null && p.weekendPrice !== "" ? Number(p.weekendPrice) : 0,
       originalPrice: Number(p.originalPrice ?? Math.round(Number(p.price ?? fallbackPrice) * 1.8)),
       cancellation: p.cancellation || "Non-Refundable",
       inclusions: Array.isArray(p.inclusions) ? p.inclusions : []
@@ -26,6 +109,7 @@ function normalizeRoomPlans(plans, fallbackPrice = 2500) {
         name: (val.name && String(val.name).trim()) || (key === "withBreakfast" ? "Room with Breakfast" : key === "roomOnly" ? "Room Only" : key),
         badge: val.badge !== undefined ? String(val.badge) : (key === "withBreakfast" ? "Breakfast" : key === "roomOnly" ? "Standard" : ""),
         price: Number(val.price ?? fallbackPrice),
+        weekendPrice: val.weekendPrice !== undefined && val.weekendPrice !== null && val.weekendPrice !== "" ? Number(val.weekendPrice) : 0,
         originalPrice: Number(val.originalPrice ?? Math.round(Number(val.price ?? fallbackPrice) * 1.8)),
         cancellation: val.cancellation || "Non-Refundable",
         inclusions: Array.isArray(val.inclusions) ? val.inclusions : []
@@ -127,6 +211,106 @@ router.get("/", async (req, res) => {
   } catch (err) {
     console.error("Fetch properties error:", err);
     return res.status(500).json({ success: false, message: err.message || "Failed to retrieve properties" });
+  }
+});
+
+// GET /api/properties/options - Fetch all saved categories & accommodation types
+router.get("/options", async (req, res) => {
+  try {
+    await ensureDefaultPropertyOptions();
+    const [categories, types] = await Promise.all([
+      PropertyOption.find({ kind: "category", active: true }).sort({ isDefault: -1, createdAt: 1 }),
+      PropertyOption.find({ kind: "type", active: true }).sort({ isDefault: -1, createdAt: 1 })
+    ]);
+    return res.status(200).json({
+      success: true,
+      data: { categories, types }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || "Failed to fetch property options" });
+  }
+});
+
+// POST /api/properties/options - Create permanent property category or accommodation type
+router.post("/options", async (req, res) => {
+  try {
+    const { kind, label, value } = req.body;
+    if (!["category", "type"].includes(kind)) {
+      return res.status(400).json({ success: false, message: "Invalid option kind. Expected 'category' or 'type'." });
+    }
+    const cleanLabel = String(label || value || "").trim();
+    if (!cleanLabel) {
+      return res.status(400).json({ success: false, message: `${kind === "category" ? "Category" : "Accommodation type"} name is required.` });
+    }
+
+    const cleanValue =
+      kind === "category"
+        ? String(value || cleanLabel)
+            .toLowerCase()
+            .trim()
+            .replace(/[^\w\s-]/g, "")
+            .replace(/[\s_]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+        : String(value || cleanLabel).trim();
+
+    if (!cleanValue) {
+      return res.status(400).json({ success: false, message: "Please provide a valid alphanumeric name." });
+    }
+
+    const existing = await PropertyOption.findOne({
+      kind,
+      $or: [
+        { value: new RegExp(`^${cleanValue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+        { label: new RegExp(`^${cleanLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") }
+      ]
+    });
+
+    if (existing) {
+      if (!existing.active) {
+        existing.active = true;
+        existing.label = cleanLabel;
+        await existing.save();
+      }
+      return res.status(200).json({
+        success: true,
+        message: "Option already exists.",
+        data: existing
+      });
+    }
+
+    const created = await PropertyOption.create({
+      kind,
+      value: cleanValue,
+      label: cleanLabel,
+      isDefault: false,
+      active: true
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `${kind === "category" ? "Property Category" : "Accommodation Type"} saved permanently.`,
+      data: created
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || "Failed to save property option" });
+  }
+});
+
+// DELETE /api/properties/options/:optionId - Delete a saved property category or accommodation type
+router.delete("/options/:optionId", async (req, res) => {
+  try {
+    const { optionId } = req.params;
+    const deleted = await PropertyOption.findByIdAndDelete(optionId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: "Property option not found." });
+    }
+    return res.status(200).json({
+      success: true,
+      message: `${deleted.kind === "category" ? "Category" : "Accommodation type"} "${deleted.label}" deleted permanently.`,
+      data: deleted
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || "Failed to delete property option" });
   }
 });
 
